@@ -1,0 +1,245 @@
+#!/system/bin/sh
+# Realme P1 RMX3870IN, TWRP recovery shell only. No persistent state.
+# Fixed destinations. No device paths, file names or mount options from the GUI.
+PATH=/system/bin
+export PATH
+umask 077
+sys=/sys
+dev=/dev/block
+info=/proc/self/mountinfo
+fslist=/proc/filesystems
+status() {
+    printf '%s\n' "$1"
+    setprop twrp.p1.media "$1" 2>/dev/null || :
+}
+stop() { status "$1"; exit 1; }
+[ "$(getprop ro.twrp.boot)" = 1 ] && [ "$(getprop ro.twrp.fastbootd)" = 0 ] &&
+[ "$(getprop ro.product.device)" = RE5C86L1 ] && [ "$(getprop ro.boot.hardware)" = mt6877 ] ||
+    { echo 'Only for RMX3870IN TWRP.'; exit 1; }
+[ "$#" = 2 ] || stop 'Use sd or usb and open or eject'
+case "$1" in
+    sd)  dest=/external_sd; label=microSD ;;
+    usb) dest=/usb-otg; label='USB OTG' ;;
+    *) stop 'Unknown device type' ;;
+esac
+# Interactive P1 OTG switch. No changes at boot, during disk scans, or on eject.
+# The USB-C controller chooses the data role. Never force a role or write VBUS.
+switch_otg() {
+    [ "$1" = usb ] || stop 'USB control only'
+    case "$2" in
+        enable) requested=1 ;;
+        disable) requested=0 ;;
+        *) stop 'Unknown OTG action' ;;
+    esac
+    [ -r "$info" ] || stop 'Cannot check USB mounts'
+    # Refuse to change power while the managed disk or a nested mount is active.
+    while read -r _id _parent _dev _root mnt _rest; do
+        case "$mnt" in
+            "$dest"|"$dest"/*) stop 'Unmount USB drive first' ;;
+        esac
+    done < "$info" || stop 'Cannot check USB mounts'
+
+    usbdir=$sys/class/oplus_chg/usb
+    control=$usbdir/otg_switch
+    [ -f "$control" ] && [ -r "$control" ] && [ -w "$control" ] &&
+        [ ! -L "$control" ] || stop 'OTG switch unavailable'
+    actual=$(readlink -f "$control") || stop 'OTG path unavailable'
+    case "$actual" in
+        "$sys"/devices/*/usb/otg_switch) ;;
+        *) stop 'Unexpected OTG path' ;;
+    esac
+    current=$(cat "$control" 2>/dev/null) || stop 'Cannot read OTG switch'
+    case "$current" in 0|1) ;; *) stop 'Unknown OTG state' ;; esac
+
+    # The observed RMX3870IN role is "none" when the connector is idle.
+    # Do not drop ADB, cut power to a host session or act on an unknown role.
+    for role in "$sys"/class/usb_role/*/role; do
+        state=$(cat "$role" 2>/dev/null) || stop 'USB role unavailable'
+        case "$state" in
+            none) ;;
+            host|device) stop 'Unplug USB cable or drive' ;;
+            *) stop 'Unknown USB role' ;;
+        esac
+    done
+    online=$(cat "$usbdir/otg_online" 2>/dev/null) || stop 'OTG status unavailable'
+    [ "$online" = 0 ] || stop 'Disconnect OTG adapter'
+    for power in "$sys"/class/power_supply/usb/online "$sys"/class/power_supply/usb/present; do
+        [ -e "$power" ] || continue
+        supply=$(cat "$power" 2>/dev/null) || stop 'USB power status unknown'
+        [ "$supply" = 0 ] || stop 'Disconnect PC or charger'
+    done
+
+    if [ "$requested" != "$current" ]; then
+        # The only write in this action goes to the validated driver switch.
+        printf '%s\n' "$requested" > "$control" || stop 'OTG switch write failed'
+    fi
+    check=$(cat "$control" 2>/dev/null) || stop 'OTG readback failed'
+    [ "$check" = "$requested" ] || stop 'OTG switch did not change'
+    if [ "$check" = 1 ]; then
+        status 'OTG on. Connect device now.'
+    else
+        status 'OTG off.'
+    fi
+    exit 0
+}
+case "$2" in enable|disable) switch_otg "$1" "$2" ;; esac
+
+action=$2
+case "$action" in open|eject) ;; confirm) [ "$1" = sd ] || stop "Unknown request" ;; *) stop 'Unknown request' ;; esac
+[ -r "$info" ] && [ -r "$fslist" ] || stop 'Missing kernel information'
+[ ! -L "$dest" ] || stop 'Unsafe mount point'
+[ -d "$dest" ] || mkdir -m 0755 "$dest" || stop 'Cannot create mount point'
+[ "$(readlink -f "$dest")" = "$dest" ] || stop 'Unexpected mount point'
+# Read the kernel's mount record, never directory contents. Reject stacked mounts.
+inspect() {
+    rec=0; matchdev=; matchopts=; matchfs=; matchsrc=; elsewhere=0
+    while read -r mid par pair root folder opt extra; do
+        if [ "$folder" = "$dest" ]; then
+            rec=$((rec+1))
+            matchdev=$pair; matchopts=$opt
+            case "$extra" in "- "*) fields=${extra#- } ;; *" - "*) fields=${extra#* - } ;; *) fields= ;; esac
+            matchfs=${fields%% *}; fields=${fields#* }; matchsrc=${fields%% *}
+        elif [ -n "$number" ] && [ "$pair" = "$number" ]; then
+            elsewhere=1
+        fi
+    done < "$info" || stop 'Cannot read mount table'
+    [ "$rec" -le 1 ] || stop 'Multiple mounts at that path'
+}
+protected() {
+    for flag in ro nodev nosuid noexec; do
+        case ",$matchopts," in *",$flag,"*) ;; *) return 1 ;; esac
+    done
+    case "$matchfs" in exfat|vfat) ;; *) return 1 ;; esac
+    case "$1:$matchsrc" in sd:"$dev"/mmcblk[0-9]*|usb:"$dev"/sd[a-z]*) ;; *) return 1 ;; esac
+}
+number=
+inspect
+# TWRP unmounts the card itself so that its MTP state stays in sync.
+if [ "$action" = confirm ]; then
+    [ "$rec" -eq 0 ] || stop 'Still mounted. Close files.'
+    status 'SD mount is clear'
+    exit 0
+fi
+if [ "$action" = eject ]; then
+    [ "$rec" -eq 1 ] || stop 'Nothing mounted here'
+    protected "$1" || stop 'Unrecognised mount. Stop.'
+
+fi
+# /dev/block/sdX also names the phone's UFS LUNs. Never infer transport from X.
+# For a card require the SD protocol, not MMC. For USB require the real USB bus
+# path, SCSI direct-access type and a physical /sys/devices tree.
+disk=
+for link in "$sys"/block/mmcblk[0-9]* "$sys"/block/sd[a-z]; do
+    [ -d "$link" ] || continue
+    name=${link##*/}
+    physical=$(readlink -f "$link") || continue
+    case "$physical" in "$sys"/devices/*/block/"$name") ;; *) continue ;; esac
+    case "$physical" in */virtual/*|*ufshci*|*/ufs/*) continue ;; esac
+    case "$1:$name" in
+        sd:mmcblk[0-9]|sd:mmcblk[0-9][0-9])
+            case "$physical" in */mmc_host/mmc*/mmc*:*"/block/$name") ;; *) continue ;; esac
+            [ "$(cat "$link/device/type" 2>/dev/null)" = SD ] || continue
+            ;;
+        usb:sd[a-z])
+            case "$physical" in */usb[0-9]*/*/host*/target*/*"/block/$name") ;; *) continue ;; esac
+            [ "$(cat "$link/device/type" 2>/dev/null)" = 0 ] || continue
+            ;;
+        *) continue ;;
+    esac
+    [ "$(cat "$link/size" 2>/dev/null)" -gt 0 ] 2>/dev/null || continue
+    [ -z "$disk" ] || stop 'Connect only one drive'
+    disk=$name; base=$physical
+done
+if [ -z "$disk" ]; then
+    if [ "$1" = usb ]; then
+        for role in "$sys"/class/usb_role/*/role; do
+            [ -r "$role" ] || continue
+            case "$(cat "$role")" in
+                host) stop 'Host active. No USB disk' ;;
+                device|none) stop 'USB host mode inactive' ;;
+            esac
+        done
+        stop 'No USB disk detected'
+    fi
+    stop 'No physical SD detected'
+fi
+choice=$disk
+selected=$base
+count=0
+for q in "$base"/"$disk"*/partition; do
+    [ -f "$q" ] || continue
+    count=$((count+1))
+    selected=${q%/partition}; choice=${selected##*/}
+    id=$(cat "$q") || stop 'Partition probe failed'
+    case "$id" in ''|*[!0-9]*|0) stop 'Invalid partition number' ;; esac
+    case "$1" in sd) expected=${disk}p$id ;; usb) expected=$disk$id ;; esac
+    [ "$choice" = "$expected" ] || stop 'Unexpected partition name'
+done
+[ "$count" -le 1 ] || stop 'Use a single-partition drive'
+source=$dev/$choice
+number=$(cat "$selected/dev") || stop 'No block identity'
+case "$number" in *[!0-9:]*|:*|*:|*:*:*|'') stop 'Invalid block identity' ;; *:*) ;; *) stop 'Missing device number' ;; esac
+want=$(printf '%x:%x' "${number%:*}" "${number#*:}") || stop 'Invalid device number'
+verify() {
+    [ -b "$source" ] && [ ! -L "$source" ] &&
+    [ "$(readlink -f "$sys/dev/block/$number")" = "$selected" ] &&
+    [ "$(readlink -f "$sys/block/$disk")" = "$base" ] &&
+    [ "$(stat -c '%t:%T' "$source")" = "$want" ] || stop 'Device changed or not ready'
+    for holder in "$selected"/holders/* "$base"/holders/*; do
+        [ ! -e "$holder" ] || stop 'Device already in use'
+    done
+}
+inspect
+if [ "$rec" -eq 1 ]; then
+    # The native storage manager owns writable FAT. Do not remount, format,
+    # create probe files or convert a read-only mount to writable here.
+    if [ "$1" = sd ] && [ "$action" = open ] && [ "$matchfs" = vfat ] &&
+       [ "$source" = "$dev/mmcblk0p1" ] && [ "$matchsrc" = "$source" ] &&
+       [ "$matchdev" = "$number" ]; then
+        case ",$matchopts," in
+            *,rw,*)
+                for flag in nosuid nodev noexec; do
+                    case ",$matchopts," in *",$flag,"*) ;; *) stop 'Check SD mount options' ;; esac
+                done
+                verify
+                status 'FAT card mounted read/write'
+                exit 0 ;;
+        esac
+    fi
+    protected "$1" && [ "$matchdev" = "$number" ] && [ "$matchsrc" = "$source" ] ||
+        stop 'Eject previous mount first'
+    verify
+    if [ "$action" = eject ]; then
+        umount "$dest" || stop 'Busy. Close open files.'
+        inspect
+        [ "$rec" -eq 0 ] || stop 'Still mounted. Do not unplug.'
+        status "$label unmounted"
+        exit 0
+    fi
+    status "$label ready (read-only)"
+    exit 0
+fi
+[ "$action" = open ] || stop 'Drive changed. Check mount.'
+[ "$elsewhere" -eq 0 ] || stop 'Already mounted elsewhere'
+# Exactly one data partition, or an unpartitioned device. No fsck, fallback
+# to a writable mount, forced USB role, password handling or format operation.
+for fs in vfat exfat; do
+    if [ "$1" = sd ] && [ "$source" = "$dev/mmcblk0p1" ] && [ "$fs" = vfat ]; then
+        continue
+    fi
+    grep -Eq "^[[:space:]]*$fs$" "$fslist" || continue
+    verify
+    if mount -t "$fs" -o ro,nosuid,nodev,noexec "$source" "$dest" 2>/dev/null; then
+        inspect
+        if [ "$rec" -eq 1 ] && [ "$matchdev" = "$number" ] &&
+           [ "$matchsrc" = "$source" ] && [ "$matchfs" = "$fs" ] && protected "$1"; then
+            status "$label $fs (read-only)"
+            exit 0
+        fi
+        umount "$dest" 2>/dev/null || stop 'Check failed. Do not unplug.'
+        stop 'Mount verification failed'
+    fi
+    inspect
+    [ "$rec" -eq 0 ] || stop 'Check mount before unplugging'
+done
+stop 'Cannot mount FAT or exFAT'

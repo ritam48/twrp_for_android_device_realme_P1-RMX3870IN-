@@ -1,0 +1,34 @@
+# Realme P1 RMX3870IN / RE5C86L1 / Android 15
+# Source, mount point, fs type, mount flags, fs_mgr flags
+# Use the MT6877 platform order. The paired entries describe filesystem alternatives.
+system /system erofs ro wait,slotselect,avb=vbmeta_system,logical,first_stage_mount,avb_keys=/avb/q-gsi.avbpubkey:/avb/r-gsi.avbpubkey:/avb/s-gsi.avbpubkey
+system /system ext4 ro wait,slotselect,avb=vbmeta_system,logical,first_stage_mount,avb_keys=/avb/q-gsi.avbpubkey:/avb/r-gsi.avbpubkey:/avb/s-gsi.avbpubkey
+vendor /vendor erofs ro wait,slotselect,avb,logical,first_stage_mount
+vendor /vendor ext4 ro wait,slotselect,avb,logical,first_stage_mount
+product /product erofs ro wait,slotselect,avb,logical,first_stage_mount
+product /product ext4 ro wait,slotselect,avb,logical,first_stage_mount
+system_ext /system_ext erofs ro wait,slotselect,avb,logical,first_stage_mount
+system_ext /system_ext ext4 ro wait,slotselect,avb,logical,first_stage_mount
+odm /odm erofs ro wait,slotselect,logical,first_stage_mount,avb_keys=/vendor/etc/oplus_avb.pubkey
+odm /odm ext4 ro wait,slotselect,logical,first_stage_mount,avb_keys=/vendor/etc/oplus_avb.pubkey
+vendor_dlkm /vendor_dlkm erofs ro wait,slotselect,avb,logical,first_stage_mount,avb_keys=/vendor/etc/oplus_avb.pubkey
+vendor_dlkm /vendor_dlkm ext4 ro wait,slotselect,avb,logical,first_stage_mount,avb_keys=/vendor/etc/oplus_avb.pubkey
+odm_dlkm /odm_dlkm erofs ro wait,slotselect,avb,logical,first_stage_mount,avb_keys=/vendor/etc/oplus_avb.pubkey
+odm_dlkm /odm_dlkm ext4 ro wait,slotselect,avb,logical,first_stage_mount,avb_keys=/vendor/etc/oplus_avb.pubkey
+system_dlkm /system_dlkm erofs ro wait,slotselect,avb,logical,first_stage_mount,avb_keys=/avb/q-gsi.avbpubkey:/avb/r-gsi.avbpubkey:/avb/s-gsi.avbpubkey
+system_dlkm /system_dlkm ext4 ro wait,slotselect,avb,logical,first_stage_mount,avb_keys=/avb/q-gsi.avbpubkey:/avb/r-gsi.avbpubkey:/avb/s-gsi.avbpubkey
+
+# The recovery UI does not need an automatic format fallback. The original
+# first-stage tables are packaged separately. FBE keys still need vendor support.
+/dev/block/by-name/metadata /metadata ext4 noatime,nosuid,nodev,discard wait,check,first_stage_mount
+/dev/block/by-name/userdata /data f2fs noatime,nosuid,nodev,discard,noflush_merge,fsync_mode=nobarrier,reserve_root=134217,resgid=1065,inlinecrypt wait,check,quota,reservedsize=128m,latemount,checkpoint=fs,fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,keydirectory=/metadata/vold/metadata_encryption,fsverity,fscompress
+
+# Select the active slot at runtime. No dedicated recovery was visible.
+/dev/block/by-name/boot /boot emmc defaults slotselect
+/dev/block/by-name/init_boot /init_boot emmc defaults slotselect
+/dev/block/by-name/vendor_boot /vendor_boot emmc defaults slotselect
+# Standard bootloader message path from RMX3870IN stock recovery.
+/dev/block/by-name/misc /misc emmc defaults defaults
+
+# P1 tray card observed on mmc0. A destination, excluded from wipe and backup sources.
+/dev/block/mmcblk0p1 /external_sd vfat nosuid,nodev,noexec,noatime,umask=0077 storage,removable,display=MicroSD,storagename=MicroSD,ignoreblkid,wipeingui=0,canbewiped=0,backup=0

@@ -1,0 +1,16 @@
+--- a/bootable/recovery/Android.mk
++++ b/bootable/recovery/Android.mk
+@@ -645,4 +645,5 @@
+ LOCAL_REQUIRED_MODULES += $(TWRP_REQUIRED_MODULES)
+ 
++LOCAL_SHARED_LIBRARIES += android.hardware.security.keymint-V1-ndk_platform
+ include $(BUILD_EXECUTABLE)
+ 
+--- a/bootable/recovery/libtar/Android.mk
++++ b/bootable/recovery/libtar/Android.mk
+@@ -69,4 +69,5 @@
+ endif
+ 
++LOCAL_SHARED_LIBRARIES += android.hardware.security.keymint-V1-ndk_platform
+ include $(BUILD_SHARED_LIBRARY)
+ 

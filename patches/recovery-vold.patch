@@ -1,0 +1,1207 @@
+--- a/bootable/recovery/gui/action.cpp
++++ b/bootable/recovery/gui/action.cpp
+@@ -491,12 +491,29 @@
+ 	return 0;
+ }
+ 
++extern bool P1PrepareDataFromMenu();
++extern bool P1ConfirmNoLock();
++
+ int GUIAction::doAction(Action action)
+ {
+ 	DataManager::GetValue(TW_SIMULATE_ACTIONS, simulate);
+ 
+ 	std::string function = gui_parse_text(action.mFunction);
+ 	std::string arg = gui_parse_text(action.mArg);
++
++    // Not registered in the caller-thread list. Use the existing worker for long actions.
++    if (function == "p1confirmnone") {
++        operation_start("Open owner storage");
++        const bool ok = !simulate && P1ConfirmNoLock();
++        operation_end(ok ? 0 : 1);
++        return ok ? 0 : 1;
++    }
++    if (function == "p1prepare") {
++        operation_start("Prepare Data");
++        const bool ok = !simulate && P1PrepareDataFromMenu();
++        operation_end(ok ? 0 : 1);
++        return ok ? 0 : 1;
++    }
+ 
+ 	// find function and execute it
+ 	mapFunc::const_iterator funcitr = mf.find(function);
+@@ -1527,6 +1544,8 @@
+ 			DataManager::GetValue("tw_crypto_user_id", userID);
+ 			if (userID != "") {
+ 				op_status = PartitionManager.Decrypt_Device(Password, atoi(userID.c_str()));
++                DataManager::SetValue("tw_crypto_password", "");
++                DataManager::SetValue("tw_crypto_display", "");
+ 				if (userID != "0") {
+ 					if (op_status != 0)
+ 						op_status = 1;
+--- a/bootable/recovery/gui/gui.cpp
++++ b/bootable/recovery/gui/gui.cpp
+@@ -33,6 +33,7 @@
+ #include <sys/mount.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <android-base/properties.h>
+ 
+ extern "C"
+ {
+@@ -757,13 +758,34 @@
+ 
+ extern "C" int gui_init(void)
+ {
+-	gr_init();
++	const bool graphicsReady = (gr_init() == 0);
+ 	TWFunc::Set_Brightness(DataManager::GetStrValue("tw_brightness"));
+ 
++	// RE5C86L1 only. Use TWRP's own blank timer once before ev_init.
++	// Keep fastbootd, the lock overlay and normal timeout behavior unchanged.
++	static bool p1DidCycle = false;
++	const bool p1Panel = android::base::GetProperty("ro.product.device", "") == "RE5C86L1" &&
++	                     android::base::GetProperty("ro.boot.hardware", "") == "mt6877";
++	if (p1Panel) {
++		if (graphicsReady && !p1DidCycle &&
++		    android::base::GetProperty("ro.twrp.fastbootd", "") == "0" &&
++		    android::base::GetProperty("ro.twrp.boot", "") == "1") {
++			p1DidCycle = true;
++			usleep(300000);  // let the initial display enable finish
++			printf("P1-T4 touch blank\n");
++			blankTimer.blank();
++			usleep(850000);  // observed off interval after the suspend event
++			blankTimer.resetTimerAndUnblank();
++			usleep(350000);  // observed controller resume took about 230 ms
++			printf("P1-T4 touch wake complete\n");
++		}
++	}
+ #ifdef TW_SCREEN_BLANK_ON_BOOT
+-        printf("TW_SCREEN_BLANK_ON_BOOT := true\n");
+-        blankTimer.blank();
+-        blankTimer.resetTimerAndUnblank();
++	else {
++		printf("TW_SCREEN_BLANK_ON_BOOT := true\n");
++		blankTimer.blank();
++		blankTimer.resetTimerAndUnblank();
++	}
+ #endif
+ 
+ 	// load and show splash screen
+--- a/bootable/recovery/partition.cpp
++++ b/bootable/recovery/partition.cpp
+@@ -804,6 +804,8 @@
+ 	ExcludeAll(Mount_Point + "/gsi"); // cow devices
+ 
+ 	int retry_count = 3;
++	if (DataManager::GetStrValue("p1_storage") == "running")
++		android::base::SetProperty("twrp.p1.step", "device_keys");
+ 	while (!android::keystore::Decrypt_DE() && --retry_count)
+ 		usleep(2000);
+ 	if (retry_count > 0) {
+@@ -812,11 +814,16 @@
+ 		Is_Decrypted = false;
+ 		DataManager::SetValue(TW_IS_ENCRYPTED, 1);
+ 		string filename;
++		if (DataManager::GetStrValue("p1_storage") == "running")
++			android::base::SetProperty("twrp.p1.step", "owner_type");
+ 		int pwd_type = android::keystore::Get_Password_Type(0, filename);
+ 		if (pwd_type < 0) {
+-			LOGERR("This TWRP does not have synthetic password decrypt support\n");
+-			pwd_type = 0;  // default password
+-		}
++			android::base::SetProperty("twrp.p1.step", "owner_unknown");
++            LOGERR("P1 owner: unable to identify lock type\n");
++            return false;
++		}
++		if (DataManager::GetStrValue("p1_storage") == "running")
++			android::base::SetProperty("twrp.p1.step", "user_list");
+ 		PartitionManager.Parse_Users();  // after load_all_de_keys() to parse_users
+ 		std::vector<users_struct>::iterator iter;
+ 		std::vector<users_struct>* userList = PartitionManager.Get_Users_List();
+@@ -1584,6 +1591,15 @@
+ }
+ 
+ bool TWPartition::Mount(bool Display_Error) {
++    // Once detection has identified encrypted userdata, avoid probing the raw
++    // volume again while the menu is coming up or the user hasn't opted in.
++    if (Mount_Point == "/data" && Is_Encrypted && !Is_Decrypted) {
++        const std::string state = DataManager::GetStrValue("p1_storage");
++        if (state == "deferred" || state == "available" || state == "failed" ||
++                state == "unavailable" || ((state == "running" || state == "prepared") &&
++                Decrypted_Block_Device.empty()))
++            return Is_Mounted();
++    }
+ 	int exfat_mounted = 0;
+ 	unsigned int flags = Mount_Flags;
+ 
+@@ -3199,8 +3215,15 @@
+ 			}
+ 		}
+ 		return;
+-	} else if (Is_Decrypted && !Decrypted_Block_Device.empty()) {
++	} else if (!Decrypted_Block_Device.empty() &&
++		       (Is_Decrypted || (Mount_Point == "/data" && Is_Encrypted &&
++		        (DataManager::GetStrValue("p1_storage") == "running" ||
++		         DataManager::GetStrValue("p1_storage") == "prepared")))) {
+ 		Actual_Block_Device = Decrypted_Block_Device;
++		if (Mount_Point == "/data" && !Is_Decrypted) {
++			Is_Present = TWFunc::Path_Exists(Decrypted_Block_Device);
++			return;
++		}
+ 		if (TWFunc::Path_Exists(Decrypted_Block_Device)) {
+ 			Is_Present = true;
+ 			return;
+--- a/bootable/recovery/partitionmanager.cpp
++++ b/bootable/recovery/partitionmanager.cpp
+@@ -102,6 +102,9 @@
+ #include "gui/pages.hpp"
+ #ifdef TW_INCLUDE_FBE
+ #include "Decrypt.h"
++#include "FsCrypt.h"
++#include <atomic>
++#include <algorithm>
+ #ifdef TW_INCLUDE_FBE_METADATA_DECRYPT
+ 	#ifdef USE_FSCRYPT
+ 	#include "cryptfs.h"
+@@ -541,7 +544,16 @@
+ 
+ 	#ifdef TW_INCLUDE_CRYPTO
+ 		DataManager::SetValue(TW_IS_ENCRYPTED, 1);
+-		Decrypt_Data();
++        // RE5C86L1. Never start this port's encrypted volume setup on the UI thread.
++        TWPartition *p1data = Find_Partition_By_Path("/data");
++        if (p1data && p1data->Is_Encrypted && !p1data->Is_Decrypted &&
++                p1data->Key_Directory == "/metadata/vold/metadata_encryption") {
++            DataManager::SetValue("p1_storage", "deferred");
++            android::base::SetProperty("twrp.p1.step", "deferred");
++            LOGINFO("P1 menu: storage deferred until requested\n");
++        } else {
++            DataManager::SetValue("p1_storage", "unavailable");
++        }
+ 	#endif
+ 
+ 		Update_System_Details();
+@@ -583,9 +595,88 @@
+ 	return true;
+ }
+ 
++#if defined(TW_INCLUDE_CRYPTO) && defined(TW_INCLUDE_FBE_METADATA_DECRYPT) && defined(USE_FSCRYPT)
++// Only accept the mapper node reported by fscrypt. The property and the
++// block node can appear at different times. Do not guess a dm number.
++static std::string P1WaitForDataMapper() {
++    const std::string prefix = "/dev/block/dm-";
++    for (int attempt = 0; attempt < 40; ++attempt) {
++        const std::string reported = android::base::GetProperty("ro.crypto.fs_crypto_blkdev", "");
++        if (reported.compare(0, 11, "/dev/block/") == 0) {
++            char *resolved = realpath(reported.c_str(), nullptr);
++            if (resolved) {
++                const std::string node(resolved);
++                free(resolved);
++                struct stat st{};
++                if (node.size() > prefix.size() && node.compare(0, prefix.size(), prefix) == 0 &&
++                    node.find_first_not_of("0123456789", prefix.size()) == std::string::npos &&
++                    stat(node.c_str(), &st) == 0 && S_ISBLK(st.st_mode)) {
++                    return node;
++                }
++            }
++        }
++        usleep(50000);
++    }
++    return {};
++}
++#endif
++
++static void P1StorageStep(const char *stage, const char *text) {
++    android::base::SetProperty("twrp.p1.step", stage);
++    DataManager::SetValue("p1_step_text", std::string(text));
++    LOGINFO("P1 menu: %s\n", stage);
++}
++
+ void TWPartitionManager::Decrypt_Data() {
+ 	#ifdef TW_INCLUDE_CRYPTO
+ 	TWPartition* Decrypt_Data = Find_Partition_By_Path("/data");
++    if (DataManager::GetStrValue("p1_storage") != "running" || !Decrypt_Data ||
++            !Decrypt_Data->Is_Encrypted || Decrypt_Data->Is_Decrypted) {
++        LOGERR("P1 menu: storage not requested or unavailable\n");
++        return;
++    }
++    P1StorageStep("prerequisites", "Checking firmware");
++    // Keep encrypted data closed if the matching mounted firmware or services are unavailable.
++    if (Decrypt_Data && Decrypt_Data->Is_Encrypted && !Decrypt_Data->Is_Decrypted) {
++        using android::base::GetProperty;
++        using android::base::SetProperty;
++        if (GetProperty("ro.product.device", "") != "RE5C86L1" ||
++            GetProperty("ro.boot.hardware", "") != "mt6877" ||
++            GetProperty("ro.twrp.fastbootd", "") != "0" ||
++            GetProperty("ro.boot.vbmeta.digest", "") != "17488c7d8e736f9c361e80ca2bff2f0f7ed216d5906522122a24e36beb4d9e55" ||
++            Decrypt_Data->Key_Directory != "/metadata/vold/metadata_encryption") {
++            LOGERR("P1-T5 firmware or metadata mismatch\n");
++            return;
++        }
++        P1StorageStep("mounts", "Checking required mounts");
++        if (!Mount_By_Path("/vendor", false) || !Mount_By_Path("/odm", false) ||
++            !Mount_By_Path("/metadata", false)) {
++            LOGERR("P1-T5 required mount unavailable\n");
++            return;
++        }
++        if (access("/vendor/app/mcRegistry", R_OK) != 0 ||
++            access("/odm/vendor/app/mcRegistry", R_OK) != 0 ||
++            access("/metadata/vold/metadata_encryption", R_OK) != 0) {
++            LOGERR("P1-T5 required directory unavailable\n");
++            return;
++        }
++        LOGINFO("P1-T5 starting firmware services\n");
++        P1StorageStep("services", "Waiting for Android services");
++        if (!SetProperty("twrp.p1.request", "1")) {
++            LOGERR("P1-T5 init trigger unavailable\n");
++            return;
++        }
++        for (int probe = 0; probe < 200; ++probe) {
++            if (GetProperty("twrp.p1.services", "") == "ready") break;
++            usleep(100000);
++        }
++        if (GetProperty("twrp.p1.services", "") != "ready") {
++            P1StorageStep("services_failed", "Android services unavailable");
++            LOGERR("P1-T5 services timed out before metadata mount\n");
++            return;
++        }
++        LOGINFO("P1-T5 authentication services registered\n");
++    }
+ 	if (Decrypt_Data && Decrypt_Data->Is_Encrypted && !Decrypt_Data->Is_Decrypted) {
+ 		Set_Crypto_State();
+ 		TWPartition* Key_Directory_Partition = Find_Partition_By_Path(Decrypt_Data->Key_Directory);
+@@ -596,57 +687,68 @@
+ 			Set_Crypto_Type("file");
+ #ifdef TW_INCLUDE_FBE_METADATA_DECRYPT
+ #ifdef USE_FSCRYPT
++			P1StorageStep("metadata", "Opening encrypted volume");
+ 			if (android::vold::fscrypt_mount_metadata_encrypted(Decrypt_Data->Actual_Block_Device, Decrypt_Data->Mount_Point, false, false, Decrypt_Data->Current_File_System, TWFunc::Path_Exists(additional_fstab) ? additional_fstab : "")) {
+-				std::string crypto_blkdev = android::base::GetProperty("ro.crypto.fs_crypto_blkdev", "error");
+-				Decrypt_Data->Decrypted_Block_Device = crypto_blkdev;
+-				LOGINFO("Successfully decrypted metadata encrypted data partition with new block device: '%s'\n", crypto_blkdev.c_str());
++				P1StorageStep("mapper", "Checking mapped volume");
++				const std::string mapped = P1WaitForDataMapper();
++				if (mapped.empty()) {
++					P1StorageStep("mapper_missing", "Mapped volume unavailable");
++					LOGERR("P1: no mapped Data block device after metadata setup\n");
++					return;
++				}
++				Decrypt_Data->Decrypted_Block_Device = mapped;
++				Decrypt_Data->Actual_Block_Device = mapped;
+ #endif
+-				Decrypt_Data->Is_Decrypted = true; // Needed to make the mount function work correctly
+-				int retry_count = 10;
+-				while (!Decrypt_Data->Mount(false) && --retry_count)
+-					usleep(500);
+-				if (Decrypt_Data->Mount(false)) {
+-					if (!Decrypt_Data->Decrypt_FBE_DE()) {
+-						LOGERR("Unable to decrypt FBE device\n");
+-					}
+-
+-				} else {
+-					LOGINFO("Failed to mount data after metadata decrypt\n");
++				// A mounted F2FS volume does not establish that a user's files
++				// are available. Keep the owner locked through this entire step.
++				P1StorageStep("mount_data", "Mounting Data");
++				if (!Decrypt_Data->Mount(false) || !Decrypt_Data->Is_Mounted()) {
++					P1StorageStep("mount_failed", "Data mount failed");
++					LOGERR("Failed to mount data after metadata decrypt\n");
++					return;
++				}
++				struct stat volume{}, directory{};
++				if (stat(Decrypt_Data->Decrypted_Block_Device.c_str(), &volume) != 0 ||
++						!S_ISBLK(volume.st_mode) || stat("/data", &directory) != 0 ||
++						directory.st_dev != volume.st_rdev) {
++					P1StorageStep("mapping_mismatch", "Unexpected Data mount");
++					LOGERR("P1: Data mount differs from the mapped block device\n");
++					return;
++				}
++				P1StorageStep("device_setup", "Checking device storage");
++				if (!Decrypt_Data->Decrypt_FBE_DE()) {
++					if (android::base::GetProperty("twrp.p1.step", "") != "owner_unknown")
++                        P1StorageStep("device_failed", "Device storage unavailable");
++					LOGERR("Unable to decrypt FBE device\n");
++					return;
+ 				}
+ 			} else {
++				P1StorageStep("metadata_failed", "Metadata setup failed");
+ 				LOGINFO("Unable to decrypt metadata encryption\n");
++				return;
+ 			}
+ #else
+ 			LOGERR("Metadata FBE decrypt support not present in this TWRP\n");
+ #endif
+ 		}
+-		if (Decrypt_Data->Is_FBE) {
+-			if (DataManager::GetIntValue(TW_CRYPTO_PWTYPE) == 0) {
+-				if (Decrypt_Device("!") == 0) {
+-					gui_msg("decrypt_success=Successfully decrypted with default password.");
+-					DataManager::SetValue(TW_IS_ENCRYPTED, 0);
+-				} else {
+-					gui_err("unable_to_decrypt=Unable to decrypt with default password.");
+-				}
+-			}
+-		} else {
+-			LOGINFO("FBE setup failed. Trying FDE...\n");
+-			Set_Crypto_State();
+-			Set_Crypto_Type("block");
+-			int password_type = cryptfs_get_password_type();
+-			if (password_type == CRYPT_TYPE_DEFAULT) {
+-				LOGINFO("Device is encrypted with the default password, attempting to decrypt.\n");
+-				if (Decrypt_Device("default_password") == 0) {
+-					gui_msg("decrypt_success=Successfully decrypted with default password.");
+-					DataManager::SetValue(TW_IS_ENCRYPTED, 0);
+-				} else {
+-					gui_err("unable_to_decrypt=Unable to decrypt with default password.");
+-				}
+-			} else {
+-				DataManager::SetValue("TW_CRYPTO_TYPE", password_type);
+-				DataManager::SetValue("tw_crypto_pwtype_0", password_type);
+-			}
+-		}
++        const int type = DataManager::GetIntValue(TW_CRYPTO_PWTYPE);
++        int owners = 0;
++        for (const auto& u : Users_List) {
++            if (u.userId != "0") continue;
++            if (static_cast<int>(u.type) != type || u.isDecrypted) {
++                P1StorageStep("owner_mismatch", "Owner information changed");
++                return;
++            }
++            ++owners;
++        }
++        if (!Decrypt_Data->Is_FBE || owners != 1 || type < 0 || type > 3 ||
++                android::base::GetProperty("twrp.user.0.decrypt", "") != "0") {
++            P1StorageStep("owner_invalid", "Owner information unavailable");
++            return;
++        }
++        // No authentication is performed by Prepare Data.
++        DataManager::SetValue("p1_owner_supported", type == 0 ? 2 : 1);
++        P1StorageStep("owner_identified", "Owner storage detected");
+ 	}
+ 	if (Decrypt_Data && (!Decrypt_Data->Is_Encrypted || Decrypt_Data->Is_Decrypted)) {
+ 		Decrypt_Adopted();
+@@ -1940,7 +2042,10 @@
+ 	if (FreeStorage != NULL) {
+ 		// Attempt to mount storage
+ 		if (!FreeStorage->Mount(false)) {
+-			gui_msg(Msg(msg::kWarning, "unable_to_mount_storage=Unable to mount storage"));
++            if (DataManager::GetStrValue("p1_storage") == "deferred" && FreeStorage->Mount_Point == "/data")
++                gui_msg("p1_storage_locked=Data is locked. Use Mount > Prepare Data.");
++            else
++                gui_msg(Msg(msg::kWarning, "unable_to_mount_storage=Unable to mount storage"));
+ 			DataManager::SetValue(TW_STORAGE_FREE_SIZE, 0);
+ 		} else {
+ 			DataManager::SetValue(TW_STORAGE_FREE_SIZE, (int)(FreeStorage->Free / 1048576LLU));
+@@ -1959,7 +2064,7 @@
+ 	if (dat != NULL) {
+ 		// reparse for /cache/recovery/command
+ 		static constexpr const char* COMMAND_FILE = "/data/cache/command";
+-		if (TWFunc::Path_Exists(COMMAND_FILE)) {
++		if (DataManager::GetStrValue("p1_storage") != "prepared" && TWFunc::Path_Exists(COMMAND_FILE)) {
+ 			startupArgs startup;
+ 			std::string content;
+ 			TWFunc::read_file(COMMAND_FILE, content);
+@@ -2103,6 +2208,18 @@
+ #endif
+ }
+ 
++// The standard vold helper reports user IDs only. Never trust a mounted
++// filesystem, a directory name, a property, or a nonzero block count alone.
++extern std::vector<int> fscrypt_get_unlocked_users();
++static bool P1OwnerInstalled() {
++    const auto users = fscrypt_get_unlocked_users();
++    if (std::find(users.begin(), users.end(), 0) == users.end()) return false;
++    struct stat data{}, media{};
++    return stat("/data", &data) == 0 && lstat("/data/media/0", &media) == 0 &&
++           S_ISDIR(media.st_mode) && data.st_dev == media.st_dev &&
++           access("/data/media/0", R_OK | X_OK) == 0;
++}
++
+ int TWPartitionManager::Decrypt_Device(string Password, int user_id) {
+ #ifdef TW_INCLUDE_CRYPTO
+ 	char crypto_blkdev[PROPERTY_VALUE_MAX];
+@@ -2117,14 +2234,32 @@
+ 	property_set("twrp.mount_to_decrypt", "1");
+ 
+ 	Set_Crypto_State();
+-	Set_Crypto_Type("block");
++	Set_Crypto_Type(DataManager::GetIntValue(TW_IS_FBE) ? "file" : "block");
+ 
+ 	if (DataManager::GetIntValue(TW_IS_FBE)) {
+ #ifdef TW_INCLUDE_FBE
+ 		if (!Mount_By_Path("/data", true)) // /data has to be mounted for FBE
+ 			return -1;
+ 
+-		bool user_need_decrypt = false;
++        // One user action, one owner and one request. Never send this lock
++        // to secondary profiles, and never switch mode following a failure.
++        const int route = DataManager::GetIntValue("p1_owner_supported");
++        const int type = DataManager::GetIntValue(TW_CRYPTO_PWTYPE);
++        if (user_id != 0 || Password.empty() ||
++                DataManager::GetStrValue("p1_storage") != "prepared" ||
++                android::base::GetProperty("twrp.p1.services", "") != "ready" ||
++                android::base::GetProperty("twrp.p1.guard", "") != "passed" ||
++                android::base::GetProperty("twrp.user.0.decrypt", "") != "0" ||
++                DataManager::GetIntValue("tw_crypto_pwtype_0") != type ||
++                (route != 1 && route != 2) ||
++                (route == 1 && (type <= 0 || type > 3 || Password == "!")) ||
++                (route == 2 && (type != 0 || Password != "!" ||
++                    DataManager::GetIntValue("p1_confirm_none") != 1))) return -1;
++        DataManager::SetValue("p1_confirm_none", 0);
++        static std::atomic_flag submitted = ATOMIC_FLAG_INIT;
++        if (submitted.test_and_set()) return -1;
++        P1StorageStep("owner_request", "Opening owner storage");
++        bool user_need_decrypt = false;
+ 		std::vector<users_struct>::iterator iter;
+ 		for (iter = Users_List.begin(); iter != Users_List.end(); iter++) {
+ 			if (atoi((*iter).userId.c_str()) == user_id && !(*iter).isDecrypted) {
+@@ -2132,8 +2267,8 @@
+ 			}
+ 		}
+ 		if (!user_need_decrypt) {
+-			LOGINFO("User %d does not require decryption\n", user_id);
+-			return 0;
++            LOGERR("P1 owner: unavailable or already open\n");
++            return -1;
+ 		}
+ 
+ 		int retry_count = 10;
+@@ -2141,31 +2276,24 @@
+ 			usleep(2000); // A small sleep is needed after mounting /data to ensure reliable decrypt...maybe because of DE?
+ 		gui_msg(Msg("decrypting_user_fbe=Attempting to decrypt FBE for user {1}...")(user_id));
+ 		if (android::keystore::Decrypt_User(user_id, Password)) {
++            if (!P1OwnerInstalled()) {
++                P1StorageStep("owner_unverified", "Storage still locked");
++                DataManager::SetValue("p1_storage", "failed");
++                return -1;
++            }
+ 			gui_msg(Msg("decrypt_user_success_fbe=User {1} Decrypted Successfully")(user_id));
+ 			Mark_User_Decrypted(user_id);
+ 			if (user_id == 0) {
+-				// When decrypting user 0 also try all other users
+-				std::vector<users_struct>::iterator iter;
+-				for (iter = Users_List.begin(); iter != Users_List.end(); iter++) {
+-					if ((*iter).userId == "0" || (*iter).isDecrypted)
+-						continue;
+-
+-					int tmp_user_id = atoi((*iter).userId.c_str());
+-					gui_msg(Msg("decrypting_user_fbe=Attempting to decrypt FBE for user {1}...")(tmp_user_id));
+-					if (android::keystore::Decrypt_User(tmp_user_id, Password) ||
+-					(Password != "!" && android::keystore::Decrypt_User(tmp_user_id, "!"))) { // "!" means default password
+-						gui_msg(Msg("decrypt_user_success_fbe=User {1} Decrypted Successfully")(tmp_user_id));
+-						Mark_User_Decrypted(tmp_user_id);
+-					} else {
+-						gui_msg(Msg("decrypt_user_fail_fbe=Failed to decrypt user {1}")(tmp_user_id));
+-					}
+-				}
+-				Post_Decrypt("");
+-			}
++                Post_Decrypt("");
++                P1StorageStep("owner_open", "Owner storage opened");
++                DataManager::SetValue("p1_storage", "opened");
++            }
+ 
+ 			return 0;
+ 		} else {
+-			gui_msg(Msg(msg::kError, "decrypt_user_fail_fbe=Failed to decrypt user {1}")(user_id));
++            P1StorageStep("owner_failed", "Storage still locked");
++            DataManager::SetValue("p1_storage", "failed");
++            gui_msg(Msg(msg::kError, "decrypt_user_fail_fbe=Failed to decrypt user {1}")(user_id));
+ 		}
+ #else
+ 		LOGERR("FBE support is not present\n");
+@@ -2392,7 +2520,7 @@
+ 
+ 	TWPartition *Partition = Find_Partition_By_Path ("/vendor");
+ 
+-	if (Partition != NULL) UnMount_By_Path("/vendor", false);
++	if (Partition != NULL && android::base::GetProperty("twrp.p1.request", "") != "1") UnMount_By_Path("/vendor", false);
+ 	UnMount_By_Path (Get_Android_Root_Path(), true);
+ 	Partition = Find_Partition_By_Path ("/product");
+ 	if (Partition != NULL) UnMount_By_Path("/product", false);
+--- a/bootable/recovery/twrp.cpp
++++ b/bootable/recovery/twrp.cpp
+@@ -25,6 +25,7 @@
+ #include <unistd.h>
+ #include <signal.h>
+ #include <thread>
++#include <atomic>
+ #include <chrono>
+ #include "recovery_utils/battery_utils.h"
+ #include "gui/twmsg.h"
+@@ -222,10 +223,13 @@
+ 	}
+ 	LOGINFO("Backup of TWRP ramdisk done.\n");
+ #endif
++    if (DataManager::GetStrValue("p1_storage") != "deferred") {
+ #ifdef TW_INCLUDE_CRYPTO
+-	android::keystore::copySqliteDb();
+-#endif
+-	Decrypt_Page(skip_decryption, datamedia);
++		if (DataManager::GetIntValue(TW_IS_FBE) && DataManager::GetIntValue(TW_CRYPTO_PWTYPE) != 0)
++			android::keystore::copySqliteDb();
++#endif
++		Decrypt_Page(skip_decryption, datamedia);
++    }
+ 
+ 	// Check for and load custom theme if present
+ 	TWFunc::check_selinux_support();
+@@ -341,7 +345,145 @@
+ 		TWFunc::tw_reboot(rb_system);
+ }
+ 
++#include <android/binder_manager.h>
++#include <android/binder_ibinder.h>
++#include <android-base/properties.h>
++
++// Invoked by recovery init in a separate process. Only the service registration loop has a time limit.
++static int P1CheckServices() {
++    const char* const names[] = {
++        "android.hardware.security.keymint.IKeyMintDevice/default",
++        "android.hardware.security.secureclock.ISecureClock/default",
++        "android.hardware.security.sharedsecret.ISharedSecret/default",
++        "android.hardware.gatekeeper.IGatekeeper/default",
++        "android.system.keystore2.IKeystoreService/default"
++    };
++    const char* const states[] = {"keymint", "secureclock", "sharedsecret", "gatekeeper", "keystore2"};
++    int prev = -1;
++    for (int attempt = 0; attempt < 120; ++attempt) {
++        int missing = -1;
++        for (int i = 0; i < 5; ++i) {
++            AIBinder* service = AServiceManager_checkService(names[i]);
++            if (!service) {
++                missing = i;
++                break;
++            }
++            AIBinder_decStrong(service);
++        }
++        if (missing < 0) {
++            return android::base::SetProperty("twrp.p1.services", "ready") ? 0 : 1;
++        }
++        if (prev != missing) {
++            android::base::SetProperty("twrp.p1.services", states[missing]);
++            prev = missing;
++        }
++        usleep(100000);
++    }
++    return 1;
++}
++
++// This code is specific to the checked RMX3870IN Android 15 firmware.
++static bool P1FirmwareMatches() {
++    using android::base::GetProperty;
++    return GetProperty("ro.product.device", "") == "RE5C86L1" &&
++           GetProperty("ro.boot.hardware", "") == "mt6877" &&
++           GetProperty("ro.boot.slot_suffix", "") == "_a" &&
++           GetProperty("ro.twrp.fastbootd", "") == "0" &&
++           GetProperty("ro.boot.vbmeta.digest", "") == "17488c7d8e736f9c361e80ca2bff2f0f7ed216d5906522122a24e36beb4d9e55" &&
++           GetProperty("ro.build.version.release", "") == "15" &&
++           GetProperty("ro.build.version.security_patch", "") == "2025-10-01" &&
++           GetProperty("ro.vendor.build.security_patch", "") == "2025-10-01" &&
++           GetProperty("ro.board.api_level", "") == "30";
++}
++
++// Invoked on the existing GUI action worker. Only the ordinary TWRP page handles credentials.
++bool P1PrepareDataFromMenu();
++bool P1PrepareDataFromMenu() {
++#ifdef TW_INCLUDE_CRYPTO
++    static std::atomic_flag attempted = ATOMIC_FLAG_INIT;
++    if (DataManager::GetStrValue("p1_storage") != "available" ||
++            DataManager::GetIntValue("tw_loaded") != 1 ||
++            !DataManager::GetIntValue(TW_IS_ENCRYPTED) ||
++            DataManager::GetIntValue(TW_IS_DECRYPTED) ||
++            !P1FirmwareMatches() ||
++            !android::base::GetProperty("twrp.p1.request", "").empty() ||
++            attempted.test_and_set()) {
++        return false;
++    }
++    DataManager::SetValue("p1_storage", "running");
++    DataManager::SetValue("p1_owner_supported", 0);
++    if (!PartitionManager.Is_Mounted_By_Path("/data")) {
++        PartitionManager.Decrypt_Data();
++    }
++    const int route = DataManager::GetIntValue("p1_owner_supported");
++    const int type = DataManager::GetIntValue(TW_CRYPTO_PWTYPE);
++    if ((route != 1 && route != 2) || (route == 2 && type != 0) ||
++            (route == 1 && (type < 1 || type > 3)) ||
++            android::base::GetProperty("twrp.p1.guard", "") != "passed" ||
++            android::base::GetProperty("twrp.p1.services", "") != "ready" ||
++            !PartitionManager.Is_Mounted_By_Path("/data") ||
++            !DataManager::GetIntValue(TW_IS_FBE) ||
++            !DataManager::GetIntValue(TW_IS_ENCRYPTED) ||
++            DataManager::GetIntValue(TW_IS_DECRYPTED) ||
++            DataManager::GetIntValue("tw_crypto_pwtype_0") != DataManager::GetIntValue(TW_CRYPTO_PWTYPE)) {
++        DataManager::SetValue("p1_storage", "failed");
++        const std::string last = android::base::GetProperty("twrp.p1.step", "unavailable");
++        LOGERR("P1 menu: storage preparation stopped at %s\n", last.c_str());
++        return false;
++    }
++    if (route == 2) {
++        DataManager::SetValue("p1_confirm_none", 0);
++        android::base::SetProperty("twrp.p1.step", "owner_confirm");
++        DataManager::SetValue("p1_storage", "prepared");
++        LOGINFO("P1 owner: confirmation required for no screen lock\n");
++        return true;
++    }
++    android::base::SetProperty("twrp.p1.step", "keystore_db");
++    DataManager::SetValue("p1_step_text", "Preparing credential prompt");
++    android::keystore::copySqliteDb();
++    android::base::SetProperty("twrp.p1.step", "prompt_available");
++    DataManager::SetValue("p1_storage", "prepared");
++    LOGINFO("P1 menu: owner prompt available\n");
++    return true;
++#else
++    return false;
++#endif
++}
++
++// Use the same no-credential mode as upstream TWRP only after a second
++// explicit screen action on an Android 15 owner identified as lock-free.
++bool P1ConfirmNoLock();
++bool P1ConfirmNoLock() {
++#if defined(TW_INCLUDE_CRYPTO) && defined(TW_INCLUDE_FBE)
++    if (!P1FirmwareMatches() ||
++            DataManager::GetStrValue("p1_storage") != "prepared" ||
++            DataManager::GetIntValue("p1_owner_supported") != 2 ||
++            DataManager::GetIntValue(TW_CRYPTO_PWTYPE) != 0 ||
++            DataManager::GetIntValue("tw_crypto_pwtype_0") != 0 ||
++            !DataManager::GetIntValue(TW_IS_FBE) ||
++            !DataManager::GetIntValue(TW_IS_ENCRYPTED) ||
++            DataManager::GetIntValue(TW_IS_DECRYPTED) ||
++            !PartitionManager.Is_Mounted_By_Path("/data") ||
++            android::base::GetProperty("twrp.p1.step","") != "owner_confirm" ||
++            android::base::GetProperty("twrp.p1.services","") != "ready" ||
++            android::base::GetProperty("twrp.p1.guard","") != "passed") return false;
++    DataManager::SetValue("p1_confirm_none", 1);
++    const int rc = PartitionManager.Decrypt_Device("!", 0);
++    DataManager::SetValue("p1_confirm_none", 0);
++    if (rc != 0 || !DataManager::GetIntValue(TW_IS_DECRYPTED) ||
++            DataManager::GetStrValue("p1_storage") != "opened") {
++        DataManager::SetValue("p1_storage", "failed");
++        return false;
++    }
++    DataManager::SetValue(TW_IS_ENCRYPTED, 0);
++    return true;
++#else
++    return false;
++#endif
++}
++
+ int main(int argc, char **argv) {
++    if (argc == 2 && !strcmp(argv[1], "--p1-check-services")) return P1CheckServices();
+ 	// Recovery needs to install world-readable files, so clear umask
+ 	// set by init
+ 	umask(0);
+@@ -409,11 +551,14 @@
+ #endif
+ 
+ 	printf("Starting the UI...\n");
++	android::base::SetProperty("twrp.p1.step", "display");
+ 	gui_init();
+ 
++	android::base::SetProperty("twrp.p1.step", "partitions");
+ 	if (!startup.Get_Fastboot_Mode()) PartitionManager.Setup_Fstab_Partitions(true);
+ 
+ 	// Load up all the resources
++	android::base::SetProperty("twrp.p1.step", "resources");
+ 	gui_loadResources();
+ 
+ 	std::string value;
+@@ -485,6 +630,7 @@
+ 		reboot();
+ 		return 0;
+ 	} else {
++		android::base::SetProperty("twrp.p1.step", "recovery_mode");
+ 		process_recovery_mode(adb_bu_fifo, startup.Should_Skip_Decryption());
+ 	}
+ 
+@@ -492,6 +638,17 @@
+ 	GUIConsole::Translate_Now();
+ 
+ 	TWFunc::checkforapp(); //Checking compatibility for TWRP app
++
++    // Use only the menu path, never fastbootd, an update script, or a restarted process.
++    if (DataManager::GetStrValue("p1_storage") == "deferred" &&
++            !startup.Should_Skip_Decryption() &&
++            android::base::GetProperty("twrp.crash_counter", "") == "0" &&
++            android::base::GetProperty("twrp.p1.request", "").empty() &&
++            P1FirmwareMatches()) {
++        DataManager::SetValue("p1_storage", "available");
++    }
++    android::base::SetProperty("twrp.p1.step", "menu");
++    LOGINFO("P1 menu: entering main GUI\n");
+ 
+ 	// Launch the main GUI
+ 	gui_start();
+--- a/bootable/recovery/twrpApex.cpp
++++ b/bootable/recovery/twrpApex.cpp
+@@ -97,15 +97,20 @@
+ 		return false;
+ 	}
+ 
+-	size_t device_no = 0;
+ 	for (auto&& apexFile:apexFiles) {
+ 		int num = ioctl(fd, LOOP_CTL_GET_FREE);
++		if (num < 0) {
++			LOGERR("No free loop device. %s\n", strerror(errno));
++			close(fd);
++			return false;
++		}
+ 		std::string loop_device = LOOP_BLOCK_DEVICE_DIR;
+ 		loop_device = loop_device + "loop" + std::to_string(num);
+ 		if (!TWFunc::Path_Exists(loop_device)) {
+-			int ret = mknod(loop_device.c_str(), S_IFBLK | S_IRUSR | S_IWUSR , makedev(7, device_no));
++			int ret = mknod(loop_device.c_str(), S_IFBLK | S_IRUSR | S_IWUSR , makedev(7, num));
+ 			if (ret != 0) {
+ 				LOGERR("Unable to create loop device: %s\n", loop_device.c_str());
++				close(fd);
+ 				return false;
+ 			}
+ 		}
+@@ -114,12 +119,13 @@
+ 			LOGINFO("Skipping non-existent apex file: %s\n", apexFile.c_str());
+ 			continue;
+ 		}
+-		bool load_result = loadApexImage(fileToMount, device_no);
++		bool load_result = loadApexImage(fileToMount, static_cast<size_t>(num));
+ 		if (!load_result) {
++			close(fd);
+ 			return false;
+ 		}
+-		device_no++;
+-	}
++	}
++	close(fd);
+ 	return true;
+ }
+ 
+@@ -152,21 +158,24 @@
+ 
+ 	memset(&info, 0, sizeof(struct loop_info64));
+ 	strlcpy((char*)info.lo_crypt_name, "twrpApex", LO_NAME_SIZE);
+-	off_t apex_size = lseek(fd, 0, SEEK_END);
+-	info.lo_sizelimit = apex_size;
++	// The backing file is a complete extracted filesystem image.
++	// A zero limit uses all of it without seeking a closed descriptor.
++	info.lo_sizelimit = 0;
+ 	if (ioctl(loop_fd, LOOP_SET_STATUS64, &info)) {
+ 		LOGERR("failed to mount loop: %s: %s\n", fileToMount.c_str(), strerror(errno));
++		ioctl(loop_fd, LOOP_CLR_FD, 0);
+ 		close(loop_fd);
+ 		return false;
+ 	}
+ 	if (ioctl(loop_fd, BLKFLSBUF, 0) == -1) {
+ 		LOGERR("Unable to flush loop device buffers\n");
++		ioctl(loop_fd, LOOP_CLR_FD, 0);
++		close(loop_fd);
+ 		return false;
+ 	}
+ 	if (ioctl(loop_fd, LOOP_SET_BLOCK_SIZE, 4096) == -1) {
+ 		LOGINFO("Failed to set DIRECT_IO buffer size\n");
+ 	}
+-	close(loop_fd);
+ 
+ 	std::string bind_mount(APEX_BASE);
+ 	std::string apex_cleaned_mount = fileToMount;
+@@ -174,18 +183,22 @@
+ 
+ 	bind_mount = bind_mount + basename(apex_cleaned_mount.c_str());
+ 
+-	int ret = mkdir(bind_mount.c_str(), 0666);
+-	if (ret != 0) {
++	int ret = mkdir(bind_mount.c_str(), 0755);
++	if (ret != 0 && errno != EEXIST) {
+ 		LOGERR("Unable to create bind mount directory: %s\n", bind_mount.c_str());
++		ioctl(loop_fd, LOOP_CLR_FD, 0);
++		close(loop_fd);
+ 		return false;
+ 	}
+ 
+ 	ret = mount(loop_device.c_str(), bind_mount.c_str(), "ext4", MS_RDONLY, nullptr);
+ 	if (ret != 0) {
+ 		LOGERR("unable to mount loop device %s to %s. Reason: %s\n", loop_device.c_str(), bind_mount.c_str(), strerror(errno));
+-		return false;
+-	}
+-
++		ioctl(loop_fd, LOOP_CLR_FD, 0);
++		close(loop_fd);
++		return false;
++	}
++	close(loop_fd);
+ 	return true;
+ }
+ 
+--- a/system/vold/Decrypt.cpp
++++ b/system/vold/Decrypt.cpp
+@@ -85,6 +85,17 @@
+ #include "KeyStorage.h"
+ #include "android/os/IVold.h"
+ 
++// Load the P1 additions after the original platform headers. The NDK
++// client can include syslog.h. Keep its common names local to this block.
++#pragma push_macro("LOG_INFO")
++#pragma push_macro("LOG_WARNING")
++#include <openssl/mem.h>
++#include <fcntl.h>
++#include <vector>
++#include "P1OwnerAidl/P1Client.inc"
++#pragma pop_macro("LOG_WARNING")
++#pragma pop_macro("LOG_INFO")
++
+ namespace apc = ::aidl::android::security::apc;
+ namespace keymint = ::aidl::android::hardware::security::keymint;
+ namespace ks2 = ::aidl::android::system::keystore2;
+@@ -247,7 +258,7 @@
+ 	std::string file = spblob_path + handle_str + suffix;
+ 	if (android::vold::pathExists(file)) {
+ 		if (!android::base::ReadFileToString(file, data)) {
+-			printf("Failed to read '%s'\n", file.c_str());
++			printf("P1 owner: record_read_failed\n");
+ 		} else
+ 			found_file = true;
+ 	} else {
+@@ -258,7 +269,7 @@
+ 		};
+ 		for (auto& file : file_paths) {
+ 			if (!android::base::ReadFileToString(file, data)) {
+-				printf("Failed to read '%s'\n", file.c_str());
++				printf("P1 owner: record_read_failed\n");
+ 			} else {
+ 				found_file = true;
+ 				break;
+@@ -275,7 +286,8 @@
+ 	if (!Get_Spblob_Data(spblob_path, handle_str, ".pwd", "password", &pwd_data))
+ 		return false;
+ 	// output_hex(pwd_data.data(), pwd_data.size());printf("\n");
+-	const int* intptr = (const int*)pwd_data.data();
++	if (pwd_data.size() < 15) return false;
++    const int* intptr = (const int*)pwd_data.data();
+ 	pwd->password_type = *intptr;
+ 	endianswap(&pwd->password_type);
+ 	//printf("password type %i\n", pwd->password_type); // 2 was PIN, 1 for pattern, 2 also for password, -1 for default password
+@@ -289,7 +301,7 @@
+ 	intptr = (const int*)byteptr;
+ 	pwd->salt_len = *intptr;
+ 	endianswap(&pwd->salt_len);
+-	if (pwd->salt_len != 0) {
++	if (pwd->salt_len > 0 && static_cast<size_t>(pwd->salt_len) <= pwd_data.size() - 15) {
+ 		pwd->salt = malloc(pwd->salt_len);
+ 		if (!pwd->salt) {
+ 			printf("Get_Password_Data malloc salt\n");
+@@ -300,13 +312,15 @@
+ 		byteptr = (const unsigned char*)intptr;
+ 		byteptr += pwd->salt_len;
+ 	} else {
+-		printf("Get_Password_Data salt_len is 0\n");
++		printf("P1 owner: invalid_record_size\n");
+ 		return false;
+ 	}
+ 	intptr = (const int*)byteptr;
+ 	pwd->handle_len = *intptr;
+ 	endianswap(&pwd->handle_len);
+-	if (pwd->handle_len != 0) {
++	if (pwd->handle_len < 0 || static_cast<size_t>(pwd->handle_len) >
++        pwd_data.size() - 15 - static_cast<size_t>(pwd->salt_len)) return false;
++    if (pwd->handle_len != 0) {
+ 		pwd->password_handle = malloc(pwd->handle_len);
+ 		if (!pwd->password_handle) {
+ 			printf("Get_Password_Data malloc password_handle\n");
+@@ -373,6 +387,57 @@
+ 	return true;
+ }
+ 
++// Only the existing, registered hardware verifier is used. Never enroll or
++// re-enroll a user. A successful Binder call alone is not authentication.
++static bool P1VerifyOwnerAidl(const int32_t uid, const void* enrolled, size_t enrolledSize,
++                              const void* supplied, size_t suppliedSize) {
++    using Service = ::aidl::android::hardware::gatekeeper::IGatekeeper;
++    using Authorization = ::aidl::android::security::authorization::IKeystoreAuthorization;
++    if (!enrolled || !supplied || !enrolledSize || !suppliedSize) return false;
++    const ::ndk::SpAIBinder gateBinder(
++        AServiceManager_checkService("android.hardware.gatekeeper.IGatekeeper/default"));
++    const auto service = gateBinder.get() ? Service::fromBinder(gateBinder) : nullptr;
++    if (!service) {
++        printf("P1 owner: gatekeeper_missing\n");
++        return false;
++    }
++    const ::ndk::SpAIBinder authBinder(AServiceManager_checkService("android.security.authorization"));
++    const auto authorization = authBinder.get() ? Authorization::fromBinder(authBinder) : nullptr;
++    if (!authorization) {
++        printf("P1 owner: authorization_missing\n");
++        return false;
++    }
++    const auto a = static_cast<const uint8_t*>(enrolled);
++    const auto b = static_cast<const uint8_t*>(supplied);
++    std::vector<uint8_t> handle(a, a + enrolledSize);
++    std::vector<uint8_t> input(b, b + suppliedSize);
++    ::aidl::android::hardware::gatekeeper::GatekeeperVerifyResponse response{};
++    printf("P1 owner: verifying_aidl\n");
++    const auto result = service->verify(uid, 0, handle, input, &response);
++    OPENSSL_cleanse(input.data(), input.size());
++    OPENSSL_cleanse(handle.data(), handle.size());
++    auto& hat = response.hardwareAuthToken;
++    bool accepted = false;
++    if (!result.isOk()) {
++        printf("P1 owner: gatekeeper_transport\n");
++    } else if (response.statusCode == Service::ERROR_RETRY_TIMEOUT) {
++        printf("P1 owner: gatekeeper_timeout\n");
++    } else if (response.statusCode != Service::STATUS_OK &&
++               response.statusCode != Service::STATUS_REENROLL) {
++        printf("P1 owner: gatekeeper_rejected\n");
++    } else if (hat.mac.size() != 32 || hat.challenge != 0 || hat.userId == 0 ||
++               hat.authenticatorType != HardwareAuthenticatorType::PASSWORD) {
++        printf("P1 owner: invalid_response\n");
++    } else if (!authorization->addAuthToken(hat).isOk()) {
++        printf("P1 owner: authorization_failed\n");
++    } else {
++        printf("P1 owner: authorization_accepted\n");
++        accepted = true;
++    }
++    if (!hat.mac.empty()) OPENSSL_cleanse(hat.mac.data(), hat.mac.size());
++    return accepted;
++}
++
+ namespace android {
+ 
+ /* These next 2 functions try to get the keystore service 50 times because
+@@ -450,6 +515,7 @@
+ 		std::string spblob_data;
+ 		if (!Get_Spblob_Data(spblob_path, handle_str, ".spblob", "spblob", &spblob_data))
+ 			return disk_decryption_secret_key;
++		if (spblob_data.size() < 30) return {};
+ 		unsigned char* byteptr = (unsigned char*)spblob_data.data();
+ 		if (*byteptr != SYNTHETIC_PASSWORD_VERSION_V2 && *byteptr != SYNTHETIC_PASSWORD_VERSION_V1
+ 				&& *byteptr != SYNTHETIC_PASSWORD_VERSION_V3) {
+@@ -503,20 +569,22 @@
+ 
+ 			ks2::KeyEntryResponse keyEntryResponse;
+ 			::ndk::SpAIBinder keystoreBinder(AServiceManager_checkService("android.system.keystore2.IKeystoreService/default"));
+-			auto keystore = ks2::IKeystoreService::fromBinder(keystoreBinder);
++			auto keystore = keystoreBinder.get() ? ks2::IKeystoreService::fromBinder(keystoreBinder) : nullptr;
++			if (!keystore) { printf("P1 owner: keystore_missing\n"); return {}; }
+ 			auto rc = keystore->getKeyEntry(keyDescriptor(keystore_alias), &keyEntryResponse);
+ 			if (!rc.isOk()) {
+ 				auto error = unwrapError(rc);
+ 				if (ks2::ResponseCode(error) == ks2::ResponseCode::KEY_NOT_FOUND) {
+ 					printf("key not found\n");
+ 				} else {
+-					printf("Failed to get key entry: %s\n", rc.getDescription().c_str());
++					printf("P1 owner: key_entry_failed\n");
+ 				}
+ 				return disk_decryption_secret_key;
+ 			}
+ 			std::variant<int, ks2::KeyEntryResponse> response = keyEntryResponse;
+ 			auto keyResponse = std::get<ks2::KeyEntryResponse>(response);
+ 			ks2::CreateOperationResponse encOperationResponse;
++			if (!keyResponse.iSecurityLevel) { printf("P1 owner: security_level_missing\n"); return {}; }
+ 			auto begin_rc = keyResponse.iSecurityLevel->createOperation(
+ 				keyResponse.metadata.key, begin_params.vector_data(), true,
+ 				&encOperationResponse);
+@@ -526,12 +594,14 @@
+ 			}
+ 			std::optional<std::vector<uint8_t>> optPlaintext;
+ 
++			if (!encOperationResponse.iOperation) { printf("P1 owner: operation_missing\n"); return {}; }
+ 			begin_rc = encOperationResponse.iOperation->finish(cipher_text_hidlvec, {}, &optPlaintext);
+ 			if (!begin_rc.isOk()) {
+ 				printf("finish reponse failed");
+ 				return disk_decryption_secret_key;
+ 			}
+ 
++			if (!optPlaintext || optPlaintext->size() < 28) { printf("P1 owner: invalid_result\n"); return {}; }
+ 			size_t keystore_result_size = optPlaintext->size();
+ 			unsigned char* keystore_result = (unsigned char*)malloc(keystore_result_size);
+ 			if (!keystore_result) {
+@@ -664,7 +734,7 @@
+ 	// printf("pwd N %i R %i P %i salt ", pwd.scryptN, pwd.scryptR, pwd.scryptP); output_hex((char*)pwd.salt, pwd.salt_len); printf("\n");
+ 	// printf("Password: '%s'\n", Password.c_str());
+ 	// The password token is the password scrypted with the parameters from the password data file
+-	unsigned char password_token[PASSWORD_TOKEN_SIZE];
++	unsigned char password_token[PASSWORD_TOKEN_SIZE]{};
+ 	if (Password != "!") {
+ 		if (!Get_Password_Data(spblob_path, handle_str, &pwd)) {
+ 			printf("Failed to Get_Password_Data\n");
+@@ -749,64 +819,20 @@
+ 		memcpy((void*)&application_id[0], (void*)&password_token[0], PASSWORD_TOKEN_SIZE);
+ 		memcpy((void*)&application_id[PASSWORD_TOKEN_SIZE], secdiscardable, SHA512_DIGEST_LENGTH);
+ 		if (Password != "!") {
+-			int ret = -1;
+-			bool request_reenroll = false;
+-			android::sp<android::hardware::gatekeeper::V1_0::IGatekeeper> gk_device;
+-			gk_device = ::android::hardware::gatekeeper::V1_0::IGatekeeper::getService();
+-			if (gk_device == nullptr) {
+-				printf("failed to get gatekeeper service\n");
+-				return Free_Return(retval, weaver_key, &pwd);
+-			}
+ 			if (pwd.handle_len <= 0) {
+ 				printf("no password handle supplied\n");
+ 				return Free_Return(retval, weaver_key, &pwd);
+ 			}
+-			android::hardware::hidl_vec<uint8_t> pwd_handle_hidl;
+-			pwd_handle_hidl.setToExternal(const_cast<uint8_t *>((const uint8_t *)pwd.password_handle), pwd.handle_len);
+ 			void* gk_pwd_token = PersonalizedHashBinary(PERSONALIZATION_USER_GK_AUTH, (char*)&password_token[0], PASSWORD_TOKEN_SIZE);
+ 			if (!gk_pwd_token) {
+ 				printf("malloc error getting gatekeeper_key\n");
+ 				return Free_Return(retval, weaver_key, &pwd);
+ 			}
+-			android::hardware::hidl_vec<uint8_t> gk_pwd_token_hidl;
+-			GKResponse gkResponse;
+-			gk_pwd_token_hidl.setToExternal(const_cast<uint8_t *>((const uint8_t *)gk_pwd_token), SHA512_DIGEST_LENGTH);
+-			android::hardware::Return<void> hwRet =
+-				gk_device->verify(fakeUid(user_id), 0 /* challenge */,
+-								  pwd_handle_hidl,
+-								  gk_pwd_token_hidl,
+-								  [&gkResponse]
+-									// []
+-									(const android::hardware::gatekeeper::V1_0::GatekeeperResponse &rsp) {
+-										// ret = static_cast<int>(rsp.code); // propagate errors
+-										if (rsp.code >= android::hardware::gatekeeper::V1_0::GatekeeperStatusCode::STATUS_OK) {
+-											gkResponse = GKResponse::ok({rsp.data.begin(), rsp.data.end()});
+-											const hw_auth_token_t* hwAuthToken =
+-												reinterpret_cast<const hw_auth_token_t*>(gkResponse.payload().data());
+-											HardwareAuthToken authToken;
+-											authToken.timestamp.milliSeconds = betoh64(hwAuthToken->timestamp);
+-											authToken.challenge = hwAuthToken->challenge;
+-											authToken.userId = hwAuthToken->user_id;
+-											authToken.authenticatorId = hwAuthToken->authenticator_id;
+-											authToken.authenticatorType = static_cast<HardwareAuthenticatorType>(
+-													betoh32(hwAuthToken->authenticator_type));
+-											authToken.mac.assign(&hwAuthToken->hmac[0], &hwAuthToken->hmac[32]);
+-											AIBinder* authzAIBinder = AServiceManager_getService("android.security.authorization");
+-											::ndk::SpAIBinder binder(authzAIBinder);
+-											auto service = aidl::android::security::authorization::IKeystoreAuthorization::fromBinder(binder);
+-											if (service == NULL) {
+-												printf("error: could not connect to keystore service\n");
+-												ALOGE("error: could not connect to keystore service\n");
+-											}
+-											auto binder_result = service->addAuthToken(authToken);
+-										}
+-									}
+-								 );
+-			free(gk_pwd_token);
+-			if (!hwRet.isOk()) {
+-				printf("gatekeeper verification failed\n");
+-				return Free_Return(retval, weaver_key, &pwd);
+-			}
++            const bool accepted = P1VerifyOwnerAidl(fakeUid(user_id), pwd.password_handle,
++                    static_cast<size_t>(pwd.handle_len), gk_pwd_token, SHA512_DIGEST_LENGTH);
++            OPENSSL_cleanse(gk_pwd_token, SHA512_DIGEST_LENGTH);
++            free(gk_pwd_token);
++            if (!accepted) return Free_Return(false, weaver_key, &pwd);
+ 		}
+ 	}
+ 	// Now we will handle https://android.googlesource.com/platform/frameworks/base/+/android-8.0.0_r23/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java#816
+@@ -827,6 +853,34 @@
+ 	return Free_Return(retval, weaver_key, &pwd);
+ }
+ 
++static bool P1NoLockLayout(const std::string& directory, const std::string& id) {
++    if (id.empty() || id.size() > 16 ||
++            id.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos ||
++            id.find_first_not_of("0") == std::string::npos) return false;
++    const auto stem = std::string(16 - id.size(), '0') + id;
++    DIR* dir = opendir(directory.c_str());
++    if (!dir) return false;
++    bool found = false;
++    bool valid = true;
++    for (;;) {
++        errno = 0;
++        const auto* e = readdir(dir);
++        if (!e) { if (errno) valid = false; break; }
++        const std::string name(e->d_name);
++        if (name.size() >= 4 && name.compare(name.size()-4, 4, ".pwd") == 0) {
++            valid = false;
++            break;
++        }
++        if (name == stem + ".spblob") {
++            struct stat st{};
++            found = fstatat(dirfd(dir), e->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
++                    S_ISREG(st.st_mode) && st.st_size > 0;
++        }
++    }
++    if (closedir(dir) != 0) valid = false;
++    return found && valid;
++}
++
+ extern "C" int Get_Password_Type(const userid_t user_id, std::string& filename) {
+ 	struct stat st;
+ 	char spblob_path_char[PATH_MAX];
+@@ -835,13 +889,21 @@
+ 		std::string spblob_path = spblob_path_char;
+ 		KeystoreInfo keystore_info;
+ 		std::string handle_str = keystore_info.getHandle(user_id);
+-		printf("Handle is '%s'\n", handle_str.c_str());
+-		password_data_struct pwd;
+-		if (!Get_Password_Data(spblob_path, handle_str, &pwd)) {
+-			printf("Failed to Get_Password_Data\n");
+-			return 0;
+-		}
+-		// In Android type 1 is pattern
++		// Never log a lock handle.
++        if (user_id == 0 && P1NoLockLayout(spblob_path, handle_str)) {
++            printf("P1 owner: no_lock_layout\n");
++            return 0;
++        }
++        password_data_struct pwd{};
++        if (!Get_Password_Data(spblob_path, handle_str, &pwd)) {
++			printf("P1 owner: type_unavailable\n");
++            free(pwd.salt);
++            free(pwd.password_handle);
++            return -1;
++		}
++		free(pwd.salt);
++        free(pwd.password_handle);
++        // In Android type 1 is pattern
+ 		// In Android <11 type 2 is PIN or password
+ 		// In Android 11+ type 3 is PIN and type 4 is password
+ 		if (pwd.password_type == 2) {
+@@ -857,13 +919,12 @@
+ 			printf("password type: PIN\n");
+ 			return 3; // In TWRP this means PIN
+ 		}
+-		printf("using default password\n");
+-		return 0; // We'll try the default password
+-	}
++		printf("P1 owner: unsupported_type\n");
++        return -1;
++	}
++	if (user_id == 0) return -1;  // P1 requires the modern Android format.
+ 	std::string path;
+-    if (user_id == 0) {
+-		path = "/data/system/";
+-	} else {
++    {
+ 		char user_id_str[5];
+ 		sprintf(user_id_str, "%i", user_id);	
+ 		path = "/data/system/users/";
+@@ -894,21 +955,23 @@
+ 	}
+     std::string filename;
+     bool Default_Password = (Password == "!");
+-    if (Get_Password_Type(user_id, filename) == 0 && !Default_Password) {
++    const int type = Get_Password_Type(user_id, filename);
++    if (type < 0 || type > 3 || (type == 0) != Default_Password) {
+ 		printf("Unknown password type\n");
+ 		return false;
+ 	}
+ 
+ 	if (Default_Password) {
+-		if (!Decrypt_CE_storage(user_id, 0, "!")) {
+-			return Decrypt_User_Synth_Pass(user_id, Password);
+-		}
+-		return true;
+-	}
++        // P1 uses the platform synthetic-password path, including when no
++        // lock is set. No legacy direct-unlock fallback and no extra call.
++        if (user_id != 0) return false;
++        return Decrypt_User_Synth_Pass(user_id, Password);
++    }
+ 	if (stat("/data/system_de/0/spblob", &st) == 0) {
+ 		printf("Using synthetic password method\n");
+ 		return Decrypt_User_Synth_Pass(user_id, Password);
+ 	}
++	if (user_id == 0) return false;
+ 	// printf("password filename is '%s'\n", filename.c_str());
+ 	if (stat(filename.c_str(), &st) != 0) {
+ 		printf("error stat'ing key file: %s\n", strerror(errno));
