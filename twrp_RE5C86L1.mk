@@ -1,4 +1,4 @@
-# Local TWRP test product for the Indian RMX3870. This builds recovery only.
+# Realme P1 5G (RMX3870IN) | @ritam48
 $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/base.mk)
 $(call inherit-product, vendor/twrp/config/common.mk)

@@ -1,0 +1,5 @@
+/prebuilt/
+__pycache__/
+*.img
+*.zip
+*.log

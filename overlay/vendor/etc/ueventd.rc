@@ -1,3 +1,0 @@
-# The Trustonic client in this ramdisk runs as system.
-/dev/mobicore       0600 system system
-/dev/mobicore-user  0660 system system

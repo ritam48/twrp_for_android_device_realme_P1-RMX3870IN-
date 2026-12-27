@@ -1,5 +1,6 @@
-# Experimental twrp-12.1 port for RMX3870IN / RE5C86L1
+# Realme P1 5G (RMX3870IN) | @ritam48
 DEVICE_PATH := device/realme/RE5C86L1
+TARGET_BOARD_PLATFORM := mt6877
 TARGET_ARCH := arm64
 TARGET_ARCH_VARIANT := armv8-a
 TARGET_CPU_ABI := arm64-v8a
@@ -7,29 +8,39 @@ TARGET_CPU_VARIANT := generic
 TARGET_NO_BOOTLOADER := true
 TARGET_NO_KERNEL := true
 TARGET_COPY_OUT_VENDOR := vendor
+
+# The stock kernel remains in boot. Recovery lives in vendor_boot v4.
 BOARD_USES_GENERIC_KERNEL_IMAGE := true
 BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT := true
 BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT := true
 BOARD_MOVE_GSI_AVB_KEYS_TO_VENDOR_BOOT := true
-include $(DEVICE_PATH)/StockConfig.mk
+BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE := 67108864
+BOARD_BOOT_HEADER_VERSION := 4
+BOARD_KERNEL_PAGESIZE := 4096
+BOARD_KERNEL_BASE := 0x00000000
+BOARD_RAMDISK_USE_LZ4 := true
+BOARD_KERNEL_CMDLINE := bootopt=64S3,32N2,64N2
+BOARD_MKBOOTIMG_ARGS += --header_version $(BOARD_BOOT_HEADER_VERSION)
+BOARD_MKBOOTIMG_ARGS += --kernel_offset 0x40080000
+BOARD_MKBOOTIMG_ARGS += --ramdisk_offset 0x51100000
+BOARD_MKBOOTIMG_ARGS += --tags_offset 0x47c80000
+BOARD_MKBOOTIMG_ARGS += --dtb_offset 0x47c80000
+BOARD_INCLUDE_DTB_IN_BOOTIMG := true
+BOARD_PREBUILT_DTBIMAGE_DIR := $(DEVICE_PATH)/prebuilt/dtb
 
-# The boot chain and system remain outside this build target.
+# Keep the original kernel modules and their loader metadata together.
+BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true
+
+# Filesystems
 BOARD_USES_METADATA_PARTITION := true
 TARGET_USERIMAGES_USE_EXT4 := true
 TARGET_USERIMAGES_USE_F2FS := true
 TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery.fstab
+
+# TWRP 12.1 maps RGBX_8888 to the XBGR8888 format used by this panel.
+TARGET_RECOVERY_PIXEL_FORMAT := "RGBX_8888"
 TW_THEME := portrait_hdpi
 TW_INCLUDE_EROFS := true
 TW_EXCLUDE_TWRPAPP := true
-# RE5C86L1 DRM needs XBGR8888. The 12.1 minuitwrp make variable maps RGBX to XBGR.
-TARGET_RECOVERY_PIXEL_FORMAT := "RGBX_8888"
-# On this branch TW_INCLUDE_CRYPTO also enables FBE, fscrypt and metadata support.
-# The P1 recovery patch defers service startup until the owner requests it.
-TW_INCLUDE_CRYPTO := true
-# Do not set a fictitious security patch level or change AVB verification flags.
-
-# Temporary Android 12L compatibility setting for this recovery build.
-# The 227 stock kernel modules and their matching loader metadata are copied
-# together. Android's generic ELF copy check would reject the .ko files.
-# This setting covers the product's copy rules. It does not change AVB.
-BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true
+TW_EXCLUDE_DEFAULT_USB_INIT := true
+# TW_INCLUDE_CRYPTO intentionally unset. Owner decryption is unverified.

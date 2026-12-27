@@ -1,4 +1,4 @@
-# Realme P1 RMX3870IN TWRP Test 3. Recovery only.
+# Realme P1 (RMX3870IN) recovery USB functions.
 # The main init.rc creates g1 and handles ADB alone, sideload and fastbootd.
 # Add just the MTP function after its parent directories exist.
 on post-fs && property:sys.usb.configfs=1

@@ -1,0 +1,49 @@
+--- a/bootable/recovery/gui/gui.cpp
++++ b/bootable/recovery/gui/gui.cpp
+@@ -33,6 +33,7 @@
+ #include <sys/mount.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <android-base/properties.h>
+ 
+ extern "C"
+ {
+@@ -757,13 +758,34 @@
+ 
+ extern "C" int gui_init(void)
+ {
+-	gr_init();
++	const bool graphicsReady = (gr_init() == 0);
+ 	TWFunc::Set_Brightness(DataManager::GetStrValue("tw_brightness"));
+ 
++	// RE5C86L1 only. Use TWRP's own blank timer once before ev_init.
++	// Keep fastbootd, the lock overlay and normal timeout behavior unchanged.
++	static bool p1DidCycle = false;
++	const bool p1Panel = android::base::GetProperty("ro.product.device", "") == "RE5C86L1" &&
++	                     android::base::GetProperty("ro.boot.hardware", "") == "mt6877";
++	if (p1Panel) {
++		if (graphicsReady && !p1DidCycle &&
++		    android::base::GetProperty("ro.twrp.fastbootd", "") == "0" &&
++		    android::base::GetProperty("ro.twrp.boot", "") == "1") {
++			p1DidCycle = true;
++			usleep(300000);  // let the initial display enable finish
++			printf("P1-T4 touch blank\n");
++			blankTimer.blank();
++			usleep(850000);  // observed off interval after the suspend event
++			blankTimer.resetTimerAndUnblank();
++			usleep(350000);  // observed controller resume took about 230 ms
++			printf("P1-T4 touch wake complete\n");
++		}
++	}
+ #ifdef TW_SCREEN_BLANK_ON_BOOT
+-        printf("TW_SCREEN_BLANK_ON_BOOT := true\n");
+-        blankTimer.blank();
+-        blankTimer.resetTimerAndUnblank();
++	else {
++		printf("TW_SCREEN_BLANK_ON_BOOT := true\n");
++		blankTimer.blank();
++		blankTimer.resetTimerAndUnblank();
++	}
+ #endif
+ 
+ 	// load and show splash screen
