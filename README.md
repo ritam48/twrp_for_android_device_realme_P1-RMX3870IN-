@@ -15,7 +15,7 @@ Use a **FAT32 microSD card** for installation files and backups. This port inclu
 
 ## Feature status
 
-These results cover earlier builds tested on the P1. The latest published image still needs its own boot test.
+These results cover latest builds tested on the P1.
 
 | Feature | Status |
 | --- | --- |
